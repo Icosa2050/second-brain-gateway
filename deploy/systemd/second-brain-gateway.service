@@ -1,0 +1,14 @@
+[Unit]
+Description=Second Brain Gateway
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/markus/second-brain-gateway
+EnvironmentFile=/home/markus/second-brain-gateway/.env
+ExecStart=/home/markus/second-brain-gateway/.venv/bin/uvicorn app:app --host ${BRAIN_HOST} --port ${BRAIN_PORT}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

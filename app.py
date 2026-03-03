@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import os
+import re
+from datetime import datetime, UTC
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.conninfo import make_conninfo
+
+
+load_dotenv(Path(__file__).resolve().with_name(".env"))
+
+
+def _env(name: str, default: str | None = None) -> str:
+    value = os.getenv(name, default)
+    if value is None:
+        raise RuntimeError(f"Missing env var: {name}")
+    return value
+
+
+def db_conninfo() -> str:
+    return make_conninfo(
+        host=_env("DB_HOST", "127.0.0.1"),
+        port=int(_env("DB_PORT", "55432")),
+        dbname=_env("DB_NAME", "agent_memory"),
+        user=_env("DB_USER", "postgres"),
+        password=_env("DB_PASSWORD"),
+    )
+
+
+app = FastAPI(title="Second Brain Gateway", version="0.1.0")
+
+
+class RememberRequest(BaseModel):
+    content: str = Field(min_length=2, max_length=20000)
+    tags: list[str] = Field(default_factory=list)
+    force: bool = False
+
+
+class RecallRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=1000)
+    limit: int = Field(default=10, ge=1, le=50)
+    project: str | None = Field(default=None, max_length=200)
+    tags: list[str] = Field(default_factory=list)
+
+
+class ForgetRequest(BaseModel):
+    id: str
+
+
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("openai_api_key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("private_key_block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+]
+
+
+def detect_secret_markers(content: str, tags: list[str]) -> list[str]:
+    haystack = content
+    if tags:
+        haystack += "\n" + ",".join(tags)
+    hits: list[str] = []
+    for name, pattern in SECRET_PATTERNS:
+        if pattern.search(haystack):
+            hits.append(name)
+    return hits
+
+
+def normalize_tags(tags: list[str]) -> list[str]:
+    out: list[str] = []
+    for t in tags:
+        cleaned = t.strip().lower()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out[:20]
+
+
+def normalize_project(project: str | None) -> str | None:
+    if not project:
+        return None
+    value = re.sub(r"[^a-zA-Z0-9._-]+", "-", project.strip().lower()).strip("-")
+    return value or None
+
+
+def project_tag(project: str | None) -> str | None:
+    normalized = normalize_project(project)
+    if not normalized:
+        return None
+    return f"project:{normalized}"
+
+
+def parse_tags_csv(tags: str | None) -> list[str]:
+    if not tags:
+        return []
+    return normalize_tags(tags.split(","))
+
+
+def conn() -> psycopg.Connection[Any]:
+    return psycopg.connect(db_conninfo(), row_factory=dict_row)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "time": datetime.now(UTC).isoformat().replace("+00:00", "Z")}
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return """<!doctype html>
+<html lang=\"en\"> 
+<head>
+<meta charset=\"utf-8\" />
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+<title>Second Brain</title>
+<style>
+:root { --bg:#0f172a; --card:#111827; --muted:#94a3b8; --text:#e2e8f0; --accent:#22c55e; --danger:#ef4444; }
+* { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif; }
+body { margin:0; background:linear-gradient(160deg,#0b1220,#111827 40%,#0b1220); color:var(--text); }
+main { max-width: 900px; margin: 0 auto; padding: 20px; }
+.card { background: rgba(17,24,39,.92); border:1px solid #334155; border-radius:14px; padding:16px; margin-bottom:16px; }
+h1 { font-size: 1.5rem; margin: 0 0 8px 0; }
+p.sub { margin:0 0 8px 0; color: var(--muted); }
+textarea, input { width:100%; border-radius:10px; border:1px solid #334155; background:#0b1220; color:var(--text); padding:10px; }
+textarea { min-height: 130px; resize: vertical; }
+.row { display:flex; gap:10px; flex-wrap:wrap; }
+button { border:0; border-radius:10px; padding:10px 14px; color:#03120a; background:var(--accent); font-weight:600; }
+button.secondary { background:#38bdf8; color:#032135; }
+button.danger { background:var(--danger); color:white; }
+small { color: var(--muted); }
+pre { white-space: pre-wrap; }
+.note { border:1px solid #334155; border-radius:10px; padding:10px; margin-top:10px; background:#0b1220; }
+.meta { color:var(--muted); font-size:.85rem; margin-bottom:4px; }
+#status { min-height: 1.2rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Second Brain Gateway</h1>
+  <p class=\"sub\">Intranet text capture + recall</p>
+  <div class=\"card\">
+    <h3>Remember</h3>
+    <textarea id=\"content\" placeholder=\"Write a thought, decision, snippet, reminder...\"></textarea>
+    <div style=\"margin-top:8px\"><input id=\"tags\" placeholder=\"tags (comma separated), e.g. home,work,idea\" /></div>
+    <div class=\"row\" style=\"margin-top:10px\">
+      <button onclick=\"remember()\">Save Note</button>
+      <button class=\"secondary\" onclick=\"recent()\">Load Recent</button>
+    </div>
+  </div>
+
+  <div class=\"card\">
+    <h3>Recall</h3>
+    <div class=\"row\">
+      <input id=\"query\" placeholder=\"Search your memory...\" style=\"flex:1\" />
+      <input id=\"limit\" type=\"number\" min=\"1\" max=\"50\" value=\"10\" style=\"width:110px\" />
+      <button class=\"secondary\" onclick=\"recall()\">Search</button>
+    </div>
+  </div>
+
+  <p id=\"status\"></p>
+  <div id=\"results\"></div>
+</main>
+<script>
+const statusEl = document.getElementById('status');
+const resultsEl = document.getElementById('results');
+
+function setStatus(s){ statusEl.textContent = s; }
+function esc(s){ return (s||'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+function renderNotes(notes){
+  if(!notes || notes.length===0){ resultsEl.innerHTML = '<div class="card"><small>No results.</small></div>'; return; }
+  resultsEl.innerHTML = notes.map(n => `
+    <div class="card note">
+      <div class="meta">${esc(n.created_at || '')} | source=${esc(n.source || '')} | id=${esc(n.id || '')}</div>
+      <pre>${esc(n.content || '')}</pre>
+      <div class="meta">tags: ${(n.tags||[]).map(esc).join(', ') || '-'}</div>
+      <button class="danger" onclick="forget('${esc(n.id)}')">Forget</button>
+    </div>
+  `).join('');
+}
+
+async function remember(){
+  const content = document.getElementById('content').value.trim();
+  const tags = document.getElementById('tags').value.split(',').map(s=>s.trim()).filter(Boolean);
+  if(!content){ setStatus('Please enter note text.'); return; }
+  setStatus('Saving...');
+  const r = await fetch('/api/remember', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({content,tags})});
+  const j = await r.json();
+  if(!r.ok){ setStatus('Save failed: ' + (j.detail || r.status)); return; }
+  setStatus('Saved.');
+  document.getElementById('content').value='';
+  recent();
+}
+
+async function recall(){
+  const query = document.getElementById('query').value.trim();
+  const limit = Number(document.getElementById('limit').value || 10);
+  if(!query){ setStatus('Enter query first.'); return; }
+  setStatus('Searching...');
+  const r = await fetch('/api/recall', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({query,limit})});
+  const j = await r.json();
+  if(!r.ok){ setStatus('Search failed: ' + (j.detail || r.status)); return; }
+  setStatus(`Found ${j.results.length} result(s).`);
+  renderNotes(j.results);
+}
+
+async function recent(){
+  setStatus('Loading recent...');
+  const r = await fetch('/api/recent?limit=20');
+  const j = await r.json();
+  if(!r.ok){ setStatus('Recent failed: ' + (j.detail || r.status)); return; }
+  setStatus(`Showing ${j.results.length} recent notes.`);
+  renderNotes(j.results);
+}
+
+async function forget(id){
+  if(!confirm('Forget this note?')) return;
+  setStatus('Forgetting...');
+  const r = await fetch('/api/forget', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({id})});
+  const j = await r.json();
+  if(!r.ok){ setStatus('Forget failed: ' + (j.detail || r.status)); return; }
+  setStatus('Forgotten.');
+  recent();
+}
+
+recent();
+</script>
+</body>
+</html>
+"""
+
+
+@app.post("/api/remember")
+def api_remember(req: RememberRequest) -> dict[str, Any]:
+    content = req.content.strip()
+    tags = normalize_tags(req.tags)
+    if not content:
+        raise HTTPException(status_code=400, detail="content is empty")
+    if not req.force:
+        markers = detect_secret_markers(content, tags)
+        if markers:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "possible secret detected; save blocked. "
+                    f"markers={','.join(markers)}. "
+                    "If intentional, resend with force=true."
+                ),
+            )
+
+    with conn() as c:
+        row = c.execute(
+            """
+            INSERT INTO mcp_memory.memory_items
+              (content, keywords, metadata, memory_type, scope, source, confidence, importance)
+            VALUES
+              (%s, %s::text[], %s::jsonb, 'episodic', 'personal', 'web_gateway', 0.9, 0.6)
+            RETURNING id::text AS id, created_at
+            """,
+            (content, tags, "{}"),
+        ).fetchone()
+    return {"ok": True, "id": row["id"], "created_at": row["created_at"]}
+
+
+@app.post("/api/recall")
+def api_recall(req: RecallRequest) -> dict[str, Any]:
+    q = req.query.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="query is empty")
+    lim = max(1, min(50, req.limit))
+    requested_tags = normalize_tags(req.tags)
+    p_tag = project_tag(req.project)
+    if p_tag and p_tag not in requested_tags:
+        requested_tags.append(p_tag)
+    tag_filter = requested_tags or None
+
+    with conn() as c:
+        rows = c.execute(
+            """
+            SELECT
+              id::text AS id,
+              content,
+              source,
+              keywords AS tags,
+              created_at,
+              ts_rank(content_tsv, plainto_tsquery('english', %s)) AS rank
+            FROM mcp_memory.memory_items
+            WHERE is_deleted = false
+              AND (expires_at IS NULL OR expires_at > now())
+              AND (
+                content_tsv @@ plainto_tsquery('english', %s)
+                OR content ILIKE '%%' || %s || '%%'
+                OR EXISTS (
+                  SELECT 1 FROM unnest(keywords) kw
+                  WHERE kw ILIKE '%%' || %s || '%%'
+                )
+              )
+              AND (
+                %s::text[] IS NULL
+                OR COALESCE(keywords, ARRAY[]::text[]) && %s::text[]
+              )
+            ORDER BY rank DESC NULLS LAST, created_at DESC
+            LIMIT %s
+            """,
+            (q, q, q, q, tag_filter, tag_filter, lim),
+        ).fetchall()
+
+        if rows:
+            ids = [r["id"] for r in rows]
+            c.execute(
+                "UPDATE mcp_memory.memory_items SET last_accessed_at = now() WHERE id::text = ANY(%s::text[])",
+                (ids,),
+            )
+
+    return {"ok": True, "results": rows}
+
+
+@app.get("/api/recent")
+def api_recent(limit: int = 20, project: str | None = None, tags: str | None = None) -> dict[str, Any]:
+    lim = max(1, min(50, limit))
+    requested_tags = parse_tags_csv(tags)
+    p_tag = project_tag(project)
+    if p_tag and p_tag not in requested_tags:
+        requested_tags.append(p_tag)
+    tag_filter = requested_tags or None
+    with conn() as c:
+        rows = c.execute(
+            """
+            SELECT id::text AS id, content, source, keywords AS tags, created_at
+            FROM mcp_memory.memory_items
+            WHERE is_deleted = false
+              AND (expires_at IS NULL OR expires_at > now())
+              AND (
+                %s::text[] IS NULL
+                OR COALESCE(keywords, ARRAY[]::text[]) && %s::text[]
+              )
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            (tag_filter, tag_filter, lim),
+        ).fetchall()
+    return {"ok": True, "results": rows}
+
+
+@app.get("/api/projects")
+def api_projects(limit: int = 200) -> dict[str, Any]:
+    lim = max(1, min(500, limit))
+    with conn() as c:
+        rows = c.execute(
+            """
+            SELECT
+              substring(kw from 9) AS project,
+              COUNT(*)::int AS count
+            FROM mcp_memory.memory_items
+            CROSS JOIN LATERAL unnest(COALESCE(keywords, ARRAY[]::text[])) AS kw
+            WHERE is_deleted = false
+              AND (expires_at IS NULL OR expires_at > now())
+              AND kw LIKE 'project:%%'
+              AND char_length(kw) > 8
+            GROUP BY project
+            ORDER BY count DESC, project ASC
+            LIMIT %s
+            """,
+            (lim,),
+        ).fetchall()
+    return {"ok": True, "projects": rows}
+
+
+@app.post("/api/forget")
+def api_forget(req: ForgetRequest) -> dict[str, Any]:
+    with conn() as c:
+        row = c.execute(
+            """
+            UPDATE mcp_memory.memory_items
+            SET is_deleted = true,
+                expires_at = COALESCE(expires_at, now()),
+                updated_at = now()
+            WHERE id::text = %s
+            RETURNING id::text AS id, updated_at
+            """,
+            (req.id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="note not found")
+    return {"ok": True, "id": row["id"], "updated_at": row["updated_at"]}
