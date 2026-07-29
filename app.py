@@ -55,6 +55,16 @@ class ForgetRequest(BaseModel):
     id: str
 
 
+class RetagRequest(BaseModel):
+    """Add/remove tags in place. Selects either explicit ids or a whole project."""
+
+    ids: list[str] = Field(default_factory=list)
+    project: str | None = Field(default=None, max_length=200)
+    add: list[str] = Field(default_factory=list)
+    remove: list[str] = Field(default_factory=list)
+    dry_run: bool = False
+
+
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("openai_api_key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
     ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
@@ -393,6 +403,63 @@ def api_projects(limit: int = 200) -> dict[str, Any]:
             (lim,),
         ).fetchall()
     return {"ok": True, "projects": rows}
+
+
+@app.post("/api/retag")
+def api_retag(req: RetagRequest) -> dict[str, Any]:
+    """
+    Add and/or remove tags on existing notes, preserving id and created_at.
+
+    Without this, relabelling a note means re-creating and deleting it, which
+    resets created_at and breaks the chronology the notes depend on.
+    """
+    add = normalize_tags(req.add)
+    remove = normalize_tags(req.remove)
+    if not add and not remove:
+        raise HTTPException(status_code=400, detail="provide at least one tag in add or remove")
+
+    p_tag = project_tag(req.project)
+    if bool(req.ids) == bool(p_tag):
+        raise HTTPException(status_code=400, detail="provide exactly one of ids or project")
+
+    where = "m.id::text = ANY(%(ids)s::text[])" if req.ids else "%(ptag)s = ANY(COALESCE(m.keywords, ARRAY[]::text[]))"
+    params = {"ids": req.ids, "ptag": p_tag, "add": add, "remove": remove}
+
+    with conn() as c:
+        if req.dry_run:
+            rows = c.execute(
+                f"""
+                SELECT id::text AS id, keywords AS tags
+                FROM mcp_memory.memory_items m
+                WHERE m.is_deleted = false AND {where}
+                """,
+                params,
+            ).fetchall()
+            return {"ok": True, "dry_run": True, "matched": len(rows), "results": rows}
+
+        rows = c.execute(
+            f"""
+            UPDATE mcp_memory.memory_items AS m
+            SET keywords = COALESCE((
+                  -- Dedupe by tag, keep first position, so existing tag order survives.
+                  SELECT array_agg(kw ORDER BY first_pos)
+                  FROM (
+                    SELECT kw, MIN(ord) AS first_pos
+                    FROM unnest(
+                           COALESCE(m.keywords, ARRAY[]::text[]) || %(add)s::text[]
+                         ) WITH ORDINALITY AS t(kw, ord)
+                    WHERE kw <> ALL(%(remove)s::text[])
+                    GROUP BY kw
+                  ) s
+                ), ARRAY[]::text[]),
+                updated_at = now()
+            WHERE m.is_deleted = false AND {where}
+            RETURNING m.id::text AS id, m.keywords AS tags, m.updated_at
+            """,
+            params,
+        ).fetchall()
+
+    return {"ok": True, "updated": len(rows), "results": rows}
 
 
 @app.post("/api/forget")
