@@ -286,32 +286,52 @@ def api_recall(req: RecallRequest) -> dict[str, Any]:
     with conn() as c:
         rows = c.execute(
             """
+            WITH q AS (
+              SELECT websearch_to_tsquery('english', %(query)s) AS strict_q
+            ),
+            qq AS (
+              SELECT
+                strict_q,
+                -- Broad match: OR the terms so partial matches still surface.
+                -- plainto_tsquery/websearch_to_tsquery AND every term, which made
+                -- multi-word queries return nothing. Negation queries ("foo -bar")
+                -- keep strict semantics; rewriting their & to | would invert intent.
+                CASE
+                  WHEN strict_q::text LIKE '%%!%%' THEN strict_q
+                  ELSE NULLIF(replace(strict_q::text, ' & ', ' | '), '')::tsquery
+                END AS loose_q
+              FROM q
+            )
             SELECT
-              id::text AS id,
-              content,
-              source,
-              keywords AS tags,
-              created_at,
-              ts_rank(content_tsv, plainto_tsquery('english', %s)) AS rank
-            FROM mcp_memory.memory_items
-            WHERE is_deleted = false
-              AND (expires_at IS NULL OR expires_at > now())
+              m.id::text AS id,
+              m.content,
+              m.source,
+              m.keywords AS tags,
+              m.created_at,
+              -- Rank on the broad query, then bonus notes that match every term,
+              -- so full matches still sort above partial ones.
+              COALESCE(ts_rank(m.content_tsv, qq.loose_q), 0)
+                + CASE WHEN m.content_tsv @@ qq.strict_q THEN 1.0 ELSE 0.0 END AS rank
+            FROM mcp_memory.memory_items m
+            CROSS JOIN qq
+            WHERE m.is_deleted = false
+              AND (m.expires_at IS NULL OR m.expires_at > now())
               AND (
-                content_tsv @@ plainto_tsquery('english', %s)
-                OR content ILIKE '%%' || %s || '%%'
+                m.content_tsv @@ qq.loose_q
+                OR m.content ILIKE '%%' || %(query)s || '%%'
                 OR EXISTS (
-                  SELECT 1 FROM unnest(keywords) kw
-                  WHERE kw ILIKE '%%' || %s || '%%'
+                  SELECT 1 FROM unnest(m.keywords) kw
+                  WHERE kw ILIKE '%%' || %(query)s || '%%'
                 )
               )
               AND (
-                %s::text[] IS NULL
-                OR COALESCE(keywords, ARRAY[]::text[]) && %s::text[]
+                %(tags)s::text[] IS NULL
+                OR COALESCE(m.keywords, ARRAY[]::text[]) && %(tags)s::text[]
               )
-            ORDER BY rank DESC NULLS LAST, created_at DESC
-            LIMIT %s
+            ORDER BY rank DESC NULLS LAST, m.created_at DESC
+            LIMIT %(limit)s
             """,
-            (q, q, q, q, tag_filter, tag_filter, lim),
+            {"query": q, "tags": tag_filter, "limit": lim},
         ).fetchall()
 
         if rows:
