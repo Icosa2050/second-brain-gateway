@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from datetime import datetime, UTC
@@ -42,6 +43,11 @@ class RememberRequest(BaseModel):
     content: str = Field(min_length=2, max_length=20000)
     tags: list[str] = Field(default_factory=list)
     force: bool = False
+    # Stable identity for a recurring fact. Saving again under the same key
+    # supersedes the previous note instead of appending a rival copy.
+    memory_key: str | None = Field(default=None, max_length=200)
+    # Who wrote this note (claude, codex, ...). Defaults to the web UI.
+    source: str | None = Field(default=None, max_length=50)
 
 
 class RecallRequest(BaseModel):
@@ -100,6 +106,20 @@ def normalize_project(project: str | None) -> str | None:
         return None
     value = re.sub(r"[^a-zA-Z0-9._-]+", "-", project.strip().lower()).strip("-")
     return value or None
+
+
+def normalize_memory_key(memory_key: str | None) -> str | None:
+    if not memory_key:
+        return None
+    value = re.sub(r"[^a-zA-Z0-9._:-]+", "-", memory_key.strip().lower()).strip("-")
+    return value or None
+
+
+def normalize_source(source: str | None) -> str | None:
+    if not source:
+        return None
+    value = re.sub(r"[^a-zA-Z0-9._-]+", "-", source.strip().lower()).strip("-")
+    return value[:50] or None
 
 
 def project_tag(project: str | None) -> str | None:
@@ -267,18 +287,72 @@ def api_remember(req: RememberRequest) -> dict[str, Any]:
                 ),
             )
 
+    key = normalize_memory_key(req.memory_key)
+    source = normalize_source(req.source) or "web_gateway"
+
     with conn() as c:
+        prior_id: str | None = None
+        if key:
+            prior = c.execute(
+                """
+                SELECT id::text AS id
+                FROM mcp_memory.memory_items
+                WHERE memory_key = %s AND is_deleted = false
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (key,),
+            ).fetchone()
+            prior_id = prior["id"] if prior else None
+
+        if prior_id:
+            # Retire the old note first: memory_key carries a partial UNIQUE
+            # index that ignores NULLs but not is_deleted, so the retired row
+            # has to release the key before the new one can claim it. Keep the
+            # key in metadata so the chain stays queryable, and leave
+            # expires_at NULL because this is superseded history, not an
+            # expired note.
+            c.execute(
+                """
+                UPDATE mcp_memory.memory_items
+                SET is_deleted = true,
+                    memory_key = NULL,
+                    metadata = COALESCE(metadata, '{}'::jsonb)
+                               || jsonb_build_object('memory_key', %s::text, 'superseded_at', now()),
+                    updated_at = now()
+                WHERE id::text = %s
+                """,
+                (key, prior_id),
+            )
+
         row = c.execute(
             """
             INSERT INTO mcp_memory.memory_items
-              (content, keywords, metadata, memory_type, scope, source, confidence, importance)
+              (content, keywords, metadata, memory_key, memory_type, scope, source, confidence, importance)
             VALUES
-              (%s, %s::text[], %s::jsonb, 'episodic', 'personal', 'web_gateway', 0.9, 0.6)
+              (%s, %s::text[], %s::jsonb, %s, 'episodic', 'personal', %s, 0.9, 0.6)
             RETURNING id::text AS id, created_at
             """,
-            (content, tags, "{}"),
+            (content, tags, json.dumps({"supersedes": prior_id} if prior_id else {}), key, source),
         ).fetchone()
-    return {"ok": True, "id": row["id"], "created_at": row["created_at"]}
+
+        if prior_id:
+            c.execute(
+                """
+                UPDATE mcp_memory.memory_items
+                SET metadata = COALESCE(metadata, '{}'::jsonb)
+                               || jsonb_build_object('superseded_by', %s::text)
+                WHERE id::text = %s
+                """,
+                (row["id"], prior_id),
+            )
+
+    result: dict[str, Any] = {"ok": True, "id": row["id"], "created_at": row["created_at"]}
+    if key:
+        result["memory_key"] = key
+    if prior_id:
+        result["supersedes"] = prior_id
+    return result
 
 
 @app.post("/api/recall")
@@ -316,6 +390,7 @@ def api_recall(req: RecallRequest) -> dict[str, Any]:
               m.id::text AS id,
               m.content,
               m.source,
+              m.memory_key,
               m.keywords AS tags,
               m.created_at,
               -- Rank on the broad query, then bonus notes that match every term,
@@ -365,7 +440,7 @@ def api_recent(limit: int = 20, project: str | None = None, tags: str | None = N
     with conn() as c:
         rows = c.execute(
             """
-            SELECT id::text AS id, content, source, keywords AS tags, created_at
+            SELECT id::text AS id, content, source, memory_key, keywords AS tags, created_at
             FROM mcp_memory.memory_items
             WHERE is_deleted = false
               AND (expires_at IS NULL OR expires_at > now())
@@ -470,6 +545,15 @@ def api_forget(req: ForgetRequest) -> dict[str, Any]:
             UPDATE mcp_memory.memory_items
             SET is_deleted = true,
                 expires_at = COALESCE(expires_at, now()),
+                -- Release the key: its UNIQUE index ignores NULL but not
+                -- is_deleted, so a forgotten note would otherwise block that
+                -- key forever. Keep it in metadata for traceability.
+                memory_key = NULL,
+                metadata = CASE
+                  WHEN memory_key IS NULL THEN COALESCE(metadata, '{}'::jsonb)
+                  ELSE COALESCE(metadata, '{}'::jsonb)
+                       || jsonb_build_object('memory_key', memory_key)
+                END,
                 updated_at = now()
             WHERE id::text = %s
             RETURNING id::text AS id, updated_at
