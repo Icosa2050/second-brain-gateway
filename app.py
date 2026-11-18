@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hmac
 import json
+import logging
 import os
 import re
 from datetime import datetime, UTC
@@ -37,6 +39,46 @@ def db_conninfo() -> str:
 
 
 app = FastAPI(title="Second Brain Gateway", version="0.1.0")
+
+
+class BearerAuth:
+    """Authenticate all API paths before routing or reading request bodies."""
+
+    def __init__(self, app, mode: str, token: str):
+        if mode not in {"off", "warn", "enforce"}:
+            raise RuntimeError("AUTH_MODE must be off, warn, or enforce")
+        if mode == "enforce" and not token.strip():
+            raise RuntimeError("SECOND_BRAIN_TOKEN is required in enforce mode")
+        self.app, self.mode, self.token = app, mode, token.encode("utf-8")
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if scope["type"] == "http" and (path == "/api" or path.startswith("/api/")) and self.mode != "off":
+            values = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
+            parts = values[0].split(b" ", 1) if len(values) == 1 else []
+            valid = (len(parts) == 2 and parts[0].lower() == b"bearer"
+                     and bool(self.token) and hmac.compare_digest(parts[1], self.token))
+            if not valid:
+                if self.mode == "enforce":
+                    from starlette.responses import JSONResponse
+                    await JSONResponse({"detail": "Unauthorized"}, status_code=401,
+                                       headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+                    return
+                agent = next((v.decode("latin-1") for k, v in scope.get("headers", [])
+                              if k.lower() == b"user-agent"), "")
+                # JSON quoting prevents caller-controlled newlines from forging log entries.
+                logging.getLogger("uvicorn.error").warning(
+                    "Unauthenticated API caller ip=%s user_agent=%s",
+                    json.dumps((scope.get("client") or ("unknown",))[0]), json.dumps(agent[:512]),
+                )
+        await self.app(scope, receive, send)
+
+
+AUTH_MODE = os.getenv("AUTH_MODE", "off").strip().lower()
+AUTH_TOKEN = os.getenv("SECOND_BRAIN_TOKEN", "")
+# Validate even when uvicorn starts without lifespan handling.
+BearerAuth(app, AUTH_MODE, AUTH_TOKEN)
+app.add_middleware(BearerAuth, mode=AUTH_MODE, token=AUTH_TOKEN)
 
 
 class RememberRequest(BaseModel):
@@ -178,6 +220,10 @@ pre { white-space: pre-wrap; }
   <h1>Second Brain Gateway</h1>
   <p class=\"sub\">Intranet text capture + recall</p>
   <div class=\"card\">
+    <label for=\"token\">Gateway token (when required)</label>
+    <input id=\"token\" type=\"password\" autocomplete=\"off\" placeholder=\"Bearer token; kept only on this page\" />
+  </div>
+  <div class=\"card\">
     <h3>Remember</h3>
     <textarea id=\"content\" placeholder=\"Write a thought, decision, snippet, reminder...\"></textarea>
     <div style=\"margin-top:8px\"><input id=\"tags\" placeholder=\"tags (comma separated), e.g. home,work,idea\" /></div>
@@ -203,6 +249,13 @@ pre { white-space: pre-wrap; }
 const statusEl = document.getElementById('status');
 const resultsEl = document.getElementById('results');
 
+function apiFetch(path, options = {}){
+  const headers = new Headers(options.headers || {});
+  const token = document.getElementById('token').value;
+  if(token) headers.set('Authorization', 'Bearer ' + token);
+  return fetch(path, {...options, headers});
+}
+
 function setStatus(s){ statusEl.textContent = s; }
 function esc(s){ return (s||'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 
@@ -223,7 +276,7 @@ async function remember(){
   const tags = document.getElementById('tags').value.split(',').map(s=>s.trim()).filter(Boolean);
   if(!content){ setStatus('Please enter note text.'); return; }
   setStatus('Saving...');
-  const r = await fetch('/api/remember', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({content,tags})});
+  const r = await apiFetch('/api/remember', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({content,tags})});
   const j = await r.json();
   if(!r.ok){ setStatus('Save failed: ' + (j.detail || r.status)); return; }
   setStatus('Saved.');
@@ -236,7 +289,7 @@ async function recall(){
   const limit = Number(document.getElementById('limit').value || 10);
   if(!query){ setStatus('Enter query first.'); return; }
   setStatus('Searching...');
-  const r = await fetch('/api/recall', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({query,limit})});
+  const r = await apiFetch('/api/recall', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({query,limit})});
   const j = await r.json();
   if(!r.ok){ setStatus('Search failed: ' + (j.detail || r.status)); return; }
   setStatus(`Found ${j.results.length} result(s).`);
@@ -245,7 +298,7 @@ async function recall(){
 
 async function recent(){
   setStatus('Loading recent...');
-  const r = await fetch('/api/recent?limit=20');
+  const r = await apiFetch('/api/recent?limit=20');
   const j = await r.json();
   if(!r.ok){ setStatus('Recent failed: ' + (j.detail || r.status)); return; }
   setStatus(`Showing ${j.results.length} recent notes.`);
@@ -255,7 +308,7 @@ async function recent(){
 async function forget(id){
   if(!confirm('Forget this note?')) return;
   setStatus('Forgetting...');
-  const r = await fetch('/api/forget', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({id})});
+  const r = await apiFetch('/api/forget', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({id})});
   const j = await r.json();
   if(!r.ok){ setStatus('Forget failed: ' + (j.detail || r.status)); return; }
   setStatus('Forgotten.');
