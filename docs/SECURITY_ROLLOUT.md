@@ -25,7 +25,8 @@ Protected full deployment backup:
   were attempted. Binding to all interfaces does not prove internet reachability.
 - Gateway journals since November 1 showed client IPs 192.168.178.34 (62
   requests), 192.168.178.45 (28), 100.124.184.44 (24), 127.0.0.1 (3), and
-  192.168.178.42 (1), at investigation time. IPs do not identify individual Macs.
+  192.168.178.42 (1), at investigation time. The user confirmed that
+  100.124.184.44 is Bernhard's Mac Studio; the other IPs are not attributed.
   Old access logs did not include user agents. Warning mode now records only
   unauthenticated callers' IP/user agent, with escaped, bounded user agents.
 - No second-brain server appeared in the inspected P50 global `.claude.json`,
@@ -39,8 +40,14 @@ Protected full deployment backup:
   legacy header is also named Authorization.
 - Fresh installation exposed an existing dependency incompatibility: MCP 2.x
   removed `FastMCP`. The client now requires `mcp[cli]>=1.12.0,<2`.
-- The Macs were not reachable from this host and have not been updated.
-  Their migration and the enforcement cutover remain manual.
+- Confirmed Mac Studio client (user `bernhard`, Tailscale 100.124.184.44):
+  Claude Code user-scope MCP server `second-brain`, configured in
+  `/Users/bernhard/.claude.json`, running
+  `/Users/bernhard/Development/second-brain-mcp/.venv/bin/second-brain-mcp`.
+  This is a local checkout and venv, not a uv tool installation. Other Macs
+  may use the same layout, but their details are unconfirmed.
+- No Mac was accessed or changed by this task. Their migration and the
+  enforcement cutover remain manual.
 
 ## 1. Install the local MCP commit on every Mac
 
@@ -51,7 +58,11 @@ not fetch it. Local MCP branch: `ao/dev/gateway-hardening/mcp-token` in
 `/tmp/second-brain-mcp-hardening`; the commit remains in the repository even
 if that temporary checkout is removed.
 
-If SSH to the P50 is available, run on each Mac (adjust its checkout path):
+On Bernhard's Mac Studio, run the following as `bernhard`; `$HOME` resolves
+to `/Users/bernhard`. These commands update its existing local checkout and
+venv, which already supplies the configured executable. On other Macs,
+confirm their checkout and executable paths first. If SSH to the P50 is
+available:
 
 ```sh
 cd "$HOME/Development/second-brain-mcp"
@@ -103,19 +114,25 @@ Keep each client's other environment settings. Set:
   `.../second-brain-mcp/.venv/bin/second-brain-mcp`, with no arguments. An old
   uvx/GitHub command may still run code without bearer support.
 
-For Claude Desktop, the usual config is
-`~/Library/Application Support/Claude/claude_desktop_config.json`.
-For Claude Code, update the active `mcpServers` entry in its actual config
-(global `~/.claude.json` or the project's `.mcp.json`). This script updates
-an existing server without displaying its environment. Set `cfg` and `name`
-to the client's actual configuration file and existing server name first:
+For Bernhard's Mac Studio, close running Claude Code sessions, then run this
+command as `bernhard`. It backs up `/Users/bernhard/.claude.json`, updates only
+the existing user-scope `second-brain` entry, and reads the token from the
+private file created in step 2. It preserves other environment settings and
+servers and does not display credentials. Editing the file avoids putting
+the token into `claude mcp add -e` shell arguments.
 
-```python
+For other Claude Code installations, confirm the active config and server
+name first; change `cfg` and `name` below if necessary. For Claude Desktop,
+use `Path.home() / 'Library/Application Support/Claude/claude_desktop_config.json'`
+as `cfg` instead.
+
+```sh
+python3 - <<'PYMAC'
 from pathlib import Path
 from datetime import datetime
 import json, os, shutil
 os.umask(0o077)
-cfg = Path.home() / 'Library/Application Support/Claude/claude_desktop_config.json'
+cfg = Path.home() / '.claude.json'
 name = 'second-brain'
 config = json.loads(cfg.read_text())
 entry = config['mcpServers'][name]  # Verify the existing name; do not add a duplicate.
@@ -130,7 +147,21 @@ entry.setdefault('env', {}).update({
 })
 cfg.write_text(json.dumps(config, indent=2) + '\n')
 cfg.chmod(0o600)
+PYMAC
 ```
+
+Start a new terminal/Claude Code session and check discovery:
+
+```sh
+claude mcp list
+```
+
+Expect the user-scope `second-brain` server to be connected, using
+`/Users/bernhard/Development/second-brain-mcp/.venv/bin/second-brain-mcp`
+on the Mac Studio. Then open Claude Code and invoke `recent(limit=1)` privately;
+`claude mcp list` checks discovery/connection, while the tool call verifies
+that the MCP subprocess can reach the HTTP gateway with the token. Do not
+paste note results or client environment values into shared logs.
 
 For Codex, back up `~/.codex/config.toml` (0600), and privately edit the
 existing server's `command`, `args`, and environment, using this structure.
