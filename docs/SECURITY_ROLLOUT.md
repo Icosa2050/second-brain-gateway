@@ -34,11 +34,15 @@ User-confirmed identities supersede the earlier unattributed IP findings:
   checkout's venv executable. The user verified both clients Connected,
   authenticated health/API 200, and no unauthenticated caller warnings in
   the preceding 15 minutes. This is user-supplied Mac verification.
-- MacBook Pro: LAN **192.168.178.42**, Tailscale **100.89.4.85**; one gateway
-  request since November 1 at the original investigation. It is not migrated
-  and is unreachable from the P50. The user explicitly accepted that it will
-  need the separate migration below. LAN access now fails; unauthenticated
-  Tailscale API calls receive 401 until migration.
+- MacBook Pro: LAN **192.168.178.42**, Tailscale **100.89.4.85**. It has
+  no local Second Brain client: Claude Code and Codex start MCP over SSH on
+  `mac-studio-ts`. Their old command used P50 Wi-Fi URL
+  `http://192.168.178.26:8088`. The user is changing both entries to the
+  existing Mac Studio launcher; no token goes to the MacBook. These SSH-run
+  clients explain gateway requests from the Studio's LAN addresses. The one
+  request directly from .42 does not describe all MacBook-initiated use.
+  Completion of the two config changes is pending user verification; Studio
+  IPs may produce transitional 401s from legacy remote processes.
 - Original gateway access counts since November 1 were: 192.168.178.34 (62),
   192.168.178.45 (28), 100.124.184.44 (24), 127.0.0.1 (3), and
   192.168.178.42 (1), measured before this task's probes. Old access logs
@@ -119,217 +123,155 @@ That earlier deployment introduced bearer modes and the web token field.
 
 ## Migrate the MacBook Pro
 
-Run all commands in this section **ON the MacBook Pro**, logged in as its
-normal user. The P50 cannot SSH into it. The steps use `$HOME` so they do not
-assume the MacBook account name. Keep Tailscale connected to reach the P50.
-Do not change the gateway back to warning mode for this migration.
+The MacBook has **no local Second Brain MCP client**. Its Claude Code and
+Codex entries start the client on the Mac Studio through SSH. The old command
+passed `SECOND_BRAIN_URL=http://192.168.178.26:8088`, the P50's Wi-Fi address.
+That LAN address is intentionally unavailable after cutover. Replace the old
+remote command with the already-migrated Mac Studio launcher. **No token or
+MCP checkout needs to be copied to the MacBook.** The token stays in
+`/Users/bernhard/.config/second-brain/token` on the Mac Studio.
 
-### 1. Preserve the MacBook's current setup and update its checkout
+The user is applying these changes. The worker has not accessed either Mac.
+Run all commands below **ON the MacBook Pro**, using its normal account and
+existing `mac-studio-ts` SSH alias. Keep Tailscale connected.
 
-Close Claude Code and Codex sessions before editing their config. Run:
+### 1. Check the SSH destination
+
+The required command shape for each client's MCP process is:
 
 ```sh
-umask 077
-migration_backup="$HOME/.config/second-brain/migration-backup-$(date +%Y%m%dT%H%M%S)"
-mkdir -p "$migration_backup"
-chmod 700 "$HOME/.config/second-brain" "$migration_backup"
-for item in "$HOME/.claude.json" "$HOME/.codex/config.toml" "$HOME/.local/bin/second-brain-mcp-p50" "$HOME/.config/second-brain/token"; do
-  if test -f "$item"; then
-    case "$item" in
-      */config.toml) saved_name=codex-config.toml ;;
-      */.claude.json) saved_name=claude.json ;;
-      *) saved_name=$(basename "$item") ;;
-    esac
-    cp -p "$item" "$migration_backup/$saved_name"
-    chmod 600 "$migration_backup/$saved_name"
-  fi
-done
-printf 'MacBook migration backup: %s\n' "$migration_backup"
-cd "$HOME/Development/second-brain-mcp"
-git status --short
-# Stop if this shows edits; preserve them before switching branches.
-git branch --show-current > "$migration_backup/client-original-branch"
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 mac-studio-ts env SECOND_BRAIN_SOURCE=claude SECOND_BRAIN_TIMEOUT_SECONDS=20 /Users/bernhard/.local/bin/second-brain-mcp-p50
 ```
 
-If the checkout is elsewhere, use its actual path here and in the launcher
-below. This task's MCP update is local-only on the P50, **not on GitHub**;
-an ordinary GitHub `git pull` will not retrieve it. If MacBook-to-P50 SSH is
-available, run these commands individually, stopping on any error:
+Use `SECOND_BRAIN_SOURCE=codex` for Codex. This command starts the stdio MCP
+server; it is the configuration command, not a standalone HTTP probe. The
+launcher sets the Tailscale URL and reads the private token on the Mac Studio.
+Do not retain the old `SECOND_BRAIN_URL=http://192.168.178.26:8088` argument
+or add an inline token to either SSH command.
+
+A harmless preflight, run on the MacBook, verifies noninteractive SSH and
+that the existing remote launcher is executable without starting MCP:
 
 ```sh
-cd "$HOME/Development/second-brain-mcp"
-git fetch ssh://markus@100.112.235.122/home/markus/Development/second-brain-mcp ao/dev/gateway-hardening/mcp-token
-git switch -c gateway-bearer-auth-20261118 16fea396406ce1c3346ea5897a2eff9f615369b7
-test -x .venv/bin/python || python3 -m venv .venv
-.venv/bin/python -m pip install -e .
-.venv/bin/python -m unittest discover -s tests -v
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 mac-studio-ts test -x /Users/bernhard/.local/bin/second-brain-mcp-p50
 ```
 
-If SSH is unavailable, on the P50 the user can export a code-only bundle:
+Exit 0 means this preflight passed. If SSH fails, fix the existing alias/key
+setup before proceeding; no change to gateway auth or bind is needed.
+
+### 2. Back up both client configurations and update Claude Code
+
+Close Claude Code and Codex sessions before editing. This script backs up
+both configs and updates the existing user-scope `second-brain` entry in
+`~/.claude.json`, preserving other servers/settings. If the actual server
+name/scope differs, update that existing entry rather than adding a duplicate.
 
 ```sh
-git -C /home/markus/Development/second-brain-mcp bundle create /tmp/second-brain-mcp-token.bundle ao/dev/gateway-hardening/mcp-token
-```
-
-Transfer that bundle privately to the MacBook, then ON THE MACBOOK substitute
-`git fetch /path/to/second-brain-mcp-token.bundle ao/dev/gateway-hardening/mcp-token`
-for the SSH fetch; run the same switch/install/test commands afterward.
-The expected MCP commit is `16fea396406ce1c3346ea5897a2eff9f615369b7`.
-
-### 2. Put only the token into the MacBook's private token file
-
-If MacBook-to-P50 SSH works, ON THE MACBOOK run the following. Token output
-is redirected straight into a private file and never shown in the terminal:
-
-```sh
-umask 077
-mkdir -p "$HOME/.config/second-brain"
-chmod 700 "$HOME/.config/second-brain"
-if ssh markus@100.112.235.122 /home/markus/second-brain-gateway/.venv/bin/python - > "$HOME/.config/second-brain/token.new" <<'PYTOKEN'
-from dotenv import dotenv_values
-value = dotenv_values('/home/markus/second-brain-gateway/.env')['SECOND_BRAIN_TOKEN']
-assert value
-print(value)
-PYTOKEN
-then
-  if test -s "$HOME/.config/second-brain/token.new"; then
-    chmod 600 "$HOME/.config/second-brain/token.new"
-    mv "$HOME/.config/second-brain/token.new" "$HOME/.config/second-brain/token"
-  else
-    rm -f "$HOME/.config/second-brain/token.new"
-    printf 'No token received; stop here.\n' >&2
-  fi
-else
-  rm -f "$HOME/.config/second-brain/token.new"
-  printf 'SSH transfer failed; stop here and use a private channel.\n' >&2
-fi
-```
-
-If SSH is unavailable, use a trusted password manager or another private
-channel to copy the token already held in the Mac Studio's
-`~/.config/second-brain/token` into the MacBook's same path. The user performs
-that transfer. Create/edit the file privately with permissions 0600; do not
-put the value into shell arguments, chat, logs or source control. Never copy
-the whole P50 `.env`, which also contains DB credentials.
-
-### 3. Create the same launcher arrangement as the Mac Studio
-
-ON THE MACBOOK:
-
-```sh
-mkdir -p "$HOME/.local/bin"
-cat > "$HOME/.local/bin/second-brain-mcp-p50" <<'SHLAUNCH'
-#!/bin/sh
-set +x
-set -eu
-token_file="$HOME/.config/second-brain/token"
-if ! test -s "$token_file"; then
-  printf 'Second Brain token file is missing or empty.\n' >&2
-  exit 1
-fi
-SECOND_BRAIN_TOKEN=$(cat "$token_file")
-export SECOND_BRAIN_TOKEN
-export SECOND_BRAIN_URL=http://100.112.235.122:8088
-exec "$HOME/Development/second-brain-mcp/.venv/bin/second-brain-mcp" "$@"
-SHLAUNCH
-chmod 700 "$HOME/.local/bin/second-brain-mcp-p50"
-chmod 600 "$HOME/.config/second-brain/token"
-```
-
-The launcher reads the protected token at every process start. Its source
-contains no token. Adjust the final executable path only if the checkout is
-not at the location used above.
-
-### 4. Point Claude Code and Codex at the launcher
-
-For Claude Code, update the user-scope `second-brain` entry in
-`~/.claude.json`. The script below preserves other servers/settings and
-removes a stale inline token from this entry so the launcher is its source:
-
-```sh
-python3 - <<'PYCLAUDE'
+python3 - <<'PYSSHCLIENT'
 from pathlib import Path
-import json, os
+from datetime import datetime
+import json, os, shutil
 os.umask(0o077)
-cfg = Path.home()/'.claude.json'
-config = json.loads(cfg.read_text()) if cfg.exists() else {}
-entry = config.setdefault('mcpServers', {}).setdefault('second-brain', {})
-entry.update(type='stdio', command=str(Path.home()/'.local/bin/second-brain-mcp-p50'), args=[])
+home = Path.home()
+backup = home/'.config/second-brain-ssh-migration'/datetime.now().strftime('%Y%m%dT%H%M%S')
+backup.mkdir(parents=True, mode=0o700)
+for cfg, name in [(home/'.claude.json', 'claude.json'), (home/'.codex/config.toml', 'codex-config.toml')]:
+    if cfg.exists():
+        shutil.copy2(cfg, backup/name)
+        (backup/name).chmod(0o600)
+cfg = home/'.claude.json'
+config = json.loads(cfg.read_text())
+entry = config['mcpServers']['second-brain']
+entry.update(type='stdio', command='/usr/bin/ssh', args=[
+    '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'mac-studio-ts',
+    'env', 'SECOND_BRAIN_SOURCE=claude', 'SECOND_BRAIN_TIMEOUT_SECONDS=20',
+    '/Users/bernhard/.local/bin/second-brain-mcp-p50',
+])
 entry.pop('url', None)
-entry.setdefault('env', {}).pop('SECOND_BRAIN_TOKEN', None)
-if cfg.exists():
-    cfg.chmod(0o600)
-cfg.write_text(json.dumps(config, indent=2)+'\n')
+for name in ['SECOND_BRAIN_URL', 'SECOND_BRAIN_TOKEN']:
+    entry.get('env', {}).pop(name, None)
 cfg.chmod(0o600)
-PYCLAUDE
+cfg.write_text(json.dumps(config, indent=2)+'\n')
+print('Client config backups:', backup)
+PYSSHCLIENT
 ```
 
-If the MacBook uses a different server name or project-scope entry, update
-that actual entry instead of creating a duplicate. Preserve its configuration
-backup first. Confirm scopes with `claude mcp list`.
+The script never reads a token file or displays credentials. It removes
+legacy inline URL/token settings from this entry; the remote launcher owns
+those settings. Unrelated environment settings are preserved.
 
-For Codex, privately edit its existing `~/.codex/config.toml` entry. Use the
-absolute launcher path; TOML does not expand `$HOME` or `~` in this value:
+### 3. Update Codex's existing SSH entry
+
+Privately edit the existing entry in `~/.codex/config.toml` to use the same
+remote launcher with the Codex source. Merge into its actual server table;
+do not duplicate it or replace unrelated settings:
 
 ```toml
 [mcp_servers.second-brain]
-command = "/Users/YOUR_MACBOOK_USER/.local/bin/second-brain-mcp-p50"
-args = []
+command = "/usr/bin/ssh"
+args = [
+  "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "mac-studio-ts",
+  "env", "SECOND_BRAIN_SOURCE=codex", "SECOND_BRAIN_TIMEOUT_SECONDS=20",
+  "/Users/bernhard/.local/bin/second-brain-mcp-p50",
+]
 ```
 
-Replace `YOUR_MACBOOK_USER` with the MacBook account name. Update the existing
-server table rather than duplicating it; retain unrelated settings. An inline
-`SECOND_BRAIN_TOKEN` is unnecessary and can be removed from this server's env
-because the launcher exports it. Keep `~/.codex/config.toml` at mode 0600.
+Remove the old remote LAN URL argument. Do not add a token to this entry;
+remove any obsolete inline `SECOND_BRAIN_URL` / `SECOND_BRAIN_TOKEN` env
+settings for this server. Keep the config protected:
 
-Fully restart both clients so they start the new launcher, then run:
+```sh
+chmod 600 "$HOME/.codex/config.toml"
+```
+
+### 4. Restart both clients and verify actual tool calls
+
+Start fresh Claude Code and Codex sessions so the old SSH-launched MCP
+processes are replaced. ON THE MACBOOK run:
 
 ```sh
 claude mcp list
 codex mcp list
 ```
 
-Expect `second-brain` Connected in Claude Code. Confirm Codex lists the
-launcher and that its MCP connection succeeds in a new session. Invoke
-`recent(limit=1)` in each client and inspect results privately; do not paste
-notes into shared logs. Connection listing checks MCP discovery; the real
-tool call checks that the gateway accepts the process's bearer token.
+Expect Claude Code's `second-brain` to be Connected. Confirm Codex lists the
+SSH/remote-launcher command and its MCP connection succeeds in a new session.
+Invoke `recent(limit=1)` from each client and inspect the results privately.
+Connection listing checks stdio MCP discovery; the actual tool call verifies
+that the remote process reaches the authenticated gateway. Do not paste note
+contents or configuration environments into shared logs.
 
-### 5. Verify HTTP from the MacBook without printing stored data
-
-ON THE MACBOOK:
+If needed, ON THE MACBOOK this read-only SSH probe performs the HTTP checks
+**on the Mac Studio** and prints only statuses; the token never leaves it:
 
 ```sh
-python3 - <<'PYVERIFY'
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 mac-studio-ts /Users/bernhard/Development/second-brain-mcp/.venv/bin/python - <<'PYREMOTEHTTP'
 from pathlib import Path
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError
-base = 'http://100.112.235.122:8088'
-key = (Path.home()/'.config/second-brain/token').read_text().strip()
+key = (Path('/Users/bernhard/.config/second-brain/token')).read_text().strip()
 assert key
-with urlopen(base+'/health', timeout=10) as response:
-    assert response.status == 200
-    response.read()
-    print('health', response.status)
-for value, expected in [(None, 401), ('Bearer deliberately-wrong-token', 401), ('Bearer '+key, 200)]:
-    headers = {} if value is None else {'Authorization': value}
-    try:
-        with urlopen(Request(base+'/api/recent?limit=1', headers=headers), timeout=10) as response:
-            status = response.status
-            response.read()
-    except HTTPError as error:
-        status = error.code
-    assert status == expected, (status, expected)
-    print('API status', status)
-PYVERIFY
+for path in ['/health', '/api/recent?limit=1']:
+    request = Request('http://100.112.235.122:8088'+path,
+                      headers={'Authorization': 'Bearer '+key})
+    with urlopen(request, timeout=10) as response:
+        assert response.status == 200
+        response.read()
+        print(path, response.status)
+PYREMOTEHTTP
 ```
 
-Expected statuses: health 200; missing/wrong token 401; valid token 200.
-The deliberate 401 probes will appear in the gateway access log under the
-MacBook's Tailscale IP. Successful HTTP plus successful tool calls in both
-clients complete migration. If a MacBook configuration change fails, restore
-its saved client config/launcher from step 1; gateway enforcement remains in
-place, and the original unmigrated client will still receive 401.
+Gateway requests from these MacBook clients originate on the **Mac Studio**.
+A Studio source IP alone therefore does not establish which Mac initiated
+the tool call. Until both client entries are switched and their old MCP
+processes restarted, 401s from the Studio's IPs may come from the legacy
+remote processes. The old LAN URL itself produces a connection failure;
+any legacy process reaching Tailscale without the token receives 401.
+These transitional failures are expected; keep gateway enforcement enabled.
+
+If a MacBook config edit fails, restore the corresponding backup from step 2
+and restart that client. This restores its old SSH setup, which still cannot
+access the enforced gateway until the launcher change is applied. No P50 or
+Mac Studio rollback is required for a MacBook configuration issue.
 
 ## P50 verification and rollback
 
@@ -400,12 +342,21 @@ because the sandbox hung on synchronous handlers; they passed there.
 
 Current cutover validation: helper isolated checks and live extracted-helper
 read-only checks passed; health/API auth matrix passed; exact socket binding
-and LAN/loopback refusal passed; read-only backup health passed. The MacBook
-instructions passed shell/Python syntax checks and isolated tests of launcher
-token loading, stale-environment override, argument forwarding, Claude config
-preservation and 0600 permissions. No Mac scripts were run on a real Mac.
+and LAN/loopback refusal passed; read-only backup health passed. The corrected MacBook
+instructions use the existing SSH-to-Mac-Studio launcher, with no local MCP
+installation or token transfer. Shell/Python/TOML syntax checks passed, as
+did isolated tests of exact SSH arguments, config preservation/backups and
+0600 permissions; no local token was created or read. No SSH commands or
+scripts were run on a real Mac by this worker.
 The five-minute watch passed 20 checks and a final probe, with zero gateway
 errors, zero service restarts and **zero 401 caller IPs during the watch**.
 It completed at 2026-11-18 07:46:40 CET. The two deliberate missing/wrong-token
 401 probes were verified before the watch and excluded from this count.
-No rollback was needed. MacBook Pro migration remains the user's next step.
+No rollback was needed. The user is updating the MacBook's two SSH entries;
+verification of those new sessions remains pending. Later Studio-source 401s
+during that transition do not change the historical watch result above.
+
+Documentation follow-up snapshot at **2026-11-18 08:01:13 CET**: enforcement
+and the sole Tailscale listener were unchanged; sanitized journal inspection
+found zero 401s in the preceding 15 minutes. This is a point-in-time P50
+observation, not verification that both MacBook sessions have been updated.

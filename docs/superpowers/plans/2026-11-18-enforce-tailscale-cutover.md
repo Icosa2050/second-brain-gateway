@@ -55,8 +55,8 @@ service to maintain; no recurring loopback client was identified.
 
 - [x] Update SECURITY_ROLLOUT.md to show actual current state and confirmed
   Mac Studio launcher; add 'Migrate the MacBook Pro' with ON-MacBook commands
-  for code transfer, private token transfer, protected launcher, Claude/Codex
-  configuration, connection checks and safe read-only verification.
+  for SSH-to-Mac-Studio launcher configuration in Claude/Codex, connection
+  checks and remote read-only verification; no token goes to the MacBook.
 - [x] Validate documented shell/Python syntax; commit repo changes locally.
 - [x] Refresh the existing registered report and report measured outcome,
   backups, unexpected 401 callers and accepted MacBook risk.
@@ -70,3 +70,9 @@ zero restarts and zero unexpected 401 callers. Original files are protected
 in /home/markus/second-brain-gateway.pre-enforce-20261118T074052+0100.
 MacBook commands passed isolated documentation checks. No Mac access, push
 or PR. Report refreshed in place; only documentation is changed in this repo.
+
+Follow-up client discovery: the MacBook has no local MCP installation; it
+starts MCP on the Mac Studio through SSH. The user is switching both entries
+to the existing Studio launcher. The corrected report supersedes the earlier
+local-install/token-transfer instructions; Studio IPs can represent MacBook
+requests, and transitional 401s are expected until both clients restart.
