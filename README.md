@@ -49,4 +49,4 @@ An example user service file is included at:
 - Secret-pattern blocking is best-effort and intentionally conservative.
 
 ## Staged security rollout
-See [the rollout and recovery guide](docs/SECURITY_ROLLOUT.md) for the current warning-mode deployment, Mac migration, Tailscale binding, enforcement checks, and rollback.
+See [the rollout and recovery guide](docs/SECURITY_ROLLOUT.md) for the current enforced Tailscale deployment, MacBook migration, Tailscale binding, enforcement checks, and rollback.
